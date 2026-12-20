@@ -1,0 +1,161 @@
+name: Build & Release Multi-Platform
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to attach builds to (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Build Linux (AppImage / deb / rpm)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            pkg-config \
+            rpm
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'app/src-tauri -> target'
+
+      - name: Install frontend dependencies & build Linux bundles
+        working-directory: app
+        run: |
+          npm install
+          npx tauri build --bundles deb,appimage,rpm
+
+      - name: Upload Linux binaries to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          shopt -s nullglob
+          FILES=(
+            app/src-tauri/target/release/bundle/deb/*.deb
+            app/src-tauri/target/release/bundle/appimage/*.AppImage
+            app/src-tauri/target/release/bundle/rpm/*.rpm
+          )
+          if [ ${#FILES[@]} -gt 0 ]; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          fi
+
+  macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: apple-silicon
+            target: aarch64-apple-darwin
+          - arch: intel
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'app/src-tauri -> target'
+
+      - name: Install frontend dependencies & build macOS dmg
+        working-directory: app
+        run: |
+          npm install
+          npx tauri build --target ${{ matrix.target }} --bundles dmg
+
+      - name: Upload macOS dmg to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          shopt -s nullglob
+          for f in app/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg; do
+            dest="CodeDrop-${TAG#v}-macos-${{ matrix.arch }}.dmg"
+            cp "$f" "$dest"
+            gh release upload "$TAG" "$dest" --clobber
+          done
+
+  ios:
+    name: Build iOS (unsigned IPA for sideloading)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'app/src-tauri -> target'
+
+      - name: Initialize & build unsigned iOS app
+        working-directory: app
+        run: |
+          npm install
+          npx tauri ios init --ci
+          npx tauri ios build --ci --export-method debugging -- -- CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" || true
+          APP_PATH=$(find src-tauri/gen/apple/build -name "*.app" -type d | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            xcodebuild -project src-tauri/gen/apple/codedrop-app.xcodeproj \
+              -scheme codedrop-app_iOS \
+              -configuration release \
+              -sdk iphoneos \
+              -derivedDataPath src-tauri/gen/apple/build/DerivedData \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              build
+            APP_PATH=$(find src-tauri/gen/apple/build/DerivedData -name "*.app" -type d | head -n 1)
+          fi
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r "../CodeDrop-${{ inputs.tag || github.ref_name }}-ios-unsigned.ipa" Payload
+
+      - name: Upload unsigned iOS IPA to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          IPA="CodeDrop-${TAG}-ios-unsigned.ipa"
+          if [ -f "$IPA" ]; then
+            gh release upload "$TAG" "$IPA" --clobber
+          fi

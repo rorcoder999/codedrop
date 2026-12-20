@@ -1,0 +1,73 @@
+[package]
+name = "codedrop-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rand = "0.8"
+spake2 = "0.4"
+hkdf = "0.12"
+sha2 = "0.10"
+chacha20poly1305 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "fs", "io-util"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+iroh = "1.7.0"
+postcard = { version = "1.2.0", features = ["use-std"] }
+blake3 = "1"
+tokio-util = { version = "0.7", features = ["io"] }
+fs4 = "1"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"] }
+axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["query", "rustls-no-provider", "stream"] }
+mime_guess = { version = "2", default-features = false }
+socket2 = "0.6"
+# The version iroh uses.
+netdev = { version = "0.48", default-features = false }
+russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-dh", "key-ecdsa", "key-rsa"] }
+igd-next = { version = "0.18", features = ["aio_tokio"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+tempfile = "3"
+rand = "0.8"
+
+[features]
+# Test hooks: send::test_drop_after, send::test_bytes_streamed,
+# session::test_force_hello_version, localsend::client::test_http.
+testing = []
+
+[[test]]
+name = "transfer"
+required-features = ["testing"]
+
+[[test]]
+name = "drop_hook"
+required-features = ["testing"]
+
+[[test]]
+name = "nearby"
+required-features = ["testing"]
+
+[[test]]
+name = "session"
+required-features = ["testing"]
+
+[[test]]
+name = "session_resume"
+required-features = ["testing"]
