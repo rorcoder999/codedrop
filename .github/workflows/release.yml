@@ -144,18 +144,37 @@ jobs:
           p = "src-tauri/gen/apple/codedrop-app.xcodeproj/project.pbxproj"
           s = open(p).read()
           s = s.replace("ProvisioningStyle = Automatic;", "ProvisioningStyle = Manual;")
-          s = s.replace("buildSettings = {", "buildSettings = {\n\t\t\t\tCODE_SIGN_STYLE = Manual;\n\t\t\t\tCODE_SIGN_IDENTITY = \"\";\n\t\t\t\tCODE_SIGNING_REQUIRED = NO;\n\t\t\t\tCODE_SIGNING_ALLOWED = NO;")
+          inject = (
+              "buildSettings = {\n"
+              "\t\t\t\tCODE_SIGN_STYLE = Manual;\n"
+              "\t\t\t\tCODE_SIGN_IDENTITY = \"\";\n"
+              "\t\t\t\tCODE_SIGNING_REQUIRED = NO;\n"
+              "\t\t\t\tCODE_SIGNING_ALLOWED = NO;\n"
+              "\t\t\t\tOTHER_LDFLAGS = (\n"
+              "\t\t\t\t\t\"$(inherited)\",\n"
+              "\t\t\t\t\t\"-lresolv\",\n"
+              "\t\t\t\t\t\"-Wl,-U,_SCDynamicStoreCopyValue\",\n"
+              "\t\t\t\t\t\"-Wl,-U,_SCDynamicStoreCreateWithOptions\",\n"
+              "\t\t\t\t\t\"-Wl,-U,_kSCDynamicStoreUseSessionKeys\",\n"
+              "\t\t\t\t);"
+          )
+          s = s.replace("buildSettings = {", inject)
           open(p, "w").write(s)
           '
-          npx tauri ios build --ci --export-method debugging || true
+          npx tauri ios build --ci --export-method debugging
           APP_PATH=$(find src-tauri/gen/apple "$HOME/Library/Developer/Xcode/DerivedData" -name "*.app" -type d 2>/dev/null | head -n 1)
           echo "Found app bundle: $APP_PATH"
           test -n "$APP_PATH"
+          ls -la "$APP_PATH"
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
           TAG="${{ inputs.tag || github.ref_name }}"
-          zip -r "../CodeDrop-${TAG#v}-ios-unsigned.ipa" Payload
+          IPA="../CodeDrop-${TAG#v}-ios-unsigned.ipa"
+          zip -r "$IPA" Payload
+          SIZE=$(wc -c < "$IPA")
+          echo "IPA size: $SIZE bytes"
+          test "$SIZE" -gt 1000000
 
       - name: Upload unsigned iOS IPA to Release
         env:
