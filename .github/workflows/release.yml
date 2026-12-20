@@ -143,11 +143,12 @@ jobs:
           python3 -c '
           p = "src-tauri/gen/apple/codedrop-app.xcodeproj/project.pbxproj"
           s = open(p).read()
-          s = s.replace("CODE_SIGN_STYLE = Automatic;", "CODE_SIGN_STYLE = Manual;\n\t\t\t\tCODE_SIGN_IDENTITY = \"\";\n\t\t\t\tCODE_SIGNING_REQUIRED = NO;\n\t\t\t\tCODE_SIGNING_ALLOWED = NO;")
+          s = s.replace("ProvisioningStyle = Automatic;", "ProvisioningStyle = Manual;")
+          s = s.replace("buildSettings = {", "buildSettings = {\n\t\t\t\tCODE_SIGN_STYLE = Manual;\n\t\t\t\tCODE_SIGN_IDENTITY = \"\";\n\t\t\t\tCODE_SIGNING_REQUIRED = NO;\n\t\t\t\tCODE_SIGNING_ALLOWED = NO;")
           open(p, "w").write(s)
           '
           npx tauri ios build --ci --export-method debugging || true
-          APP_PATH=$(find src-tauri/gen/apple/build -name "*.app" -type d | head -n 1)
+          APP_PATH=$(find src-tauri/gen/apple "$HOME/Library/Developer/Xcode/DerivedData" -name "*.app" -type d 2>/dev/null | head -n 1)
           echo "Found app bundle: $APP_PATH"
           test -n "$APP_PATH"
           rm -rf Payload
