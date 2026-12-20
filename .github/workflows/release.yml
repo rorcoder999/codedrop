@@ -161,11 +161,16 @@ jobs:
           s = s.replace("buildSettings = {", inject)
           open(p, "w").write(s)
           '
-          npx tauri ios build --ci --export-method debugging
-          APP_PATH=$(find src-tauri/gen/apple "$HOME/Library/Developer/Xcode/DerivedData" -name "*.app" -type d 2>/dev/null | head -n 1)
+          # Archive succeeds without a team; only the final signed exportArchive step fails for unsigned IPAs.
+          npx tauri ios build --ci --export-method debugging || true
+          APP_PATH=$(find src-tauri/gen/apple "$HOME/Library/Developer/Xcode/DerivedData" -path "*/Products/release-iphoneos/*.app" -type d 2>/dev/null | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            APP_PATH=$(find src-tauri/gen/apple "$HOME/Library/Developer/Xcode/DerivedData" -name "*.app" -type d 2>/dev/null | head -n 1)
+          fi
           echo "Found app bundle: $APP_PATH"
           test -n "$APP_PATH"
-          ls -la "$APP_PATH"
+          ls -lh "$APP_PATH"
+          test -f "$APP_PATH/CodeDrop"
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
