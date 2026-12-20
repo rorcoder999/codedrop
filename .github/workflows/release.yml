@@ -10,6 +10,10 @@ on:
         description: 'Existing release tag to attach builds to (e.g. v0.1.0)'
         required: true
         default: 'v0.1.0'
+      only_ios:
+        description: 'Only run the iOS build job'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -20,6 +24,7 @@ env:
 jobs:
   linux:
     name: Build Linux (AppImage / deb / rpm)
+    if: ${{ !inputs.only_ios }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -69,6 +74,7 @@ jobs:
 
   macos:
     name: Build macOS (${{ matrix.arch }})
+    if: ${{ !inputs.only_ios }}
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -134,28 +140,27 @@ jobs:
         run: |
           npm install
           npx tauri ios init --ci
-          npx tauri ios build --ci --export-method debugging -- -- CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" || true
+          python3 -c '
+          p = "src-tauri/gen/apple/codedrop-app.xcodeproj/project.pbxproj"
+          s = open(p).read()
+          s = s.replace("CODE_SIGN_STYLE = Automatic;", "CODE_SIGN_STYLE = Manual;\n\t\t\t\tCODE_SIGN_IDENTITY = \"\";\n\t\t\t\tCODE_SIGNING_REQUIRED = NO;\n\t\t\t\tCODE_SIGNING_ALLOWED = NO;")
+          open(p, "w").write(s)
+          '
+          npx tauri ios build --ci --export-method debugging || true
           APP_PATH=$(find src-tauri/gen/apple/build -name "*.app" -type d | head -n 1)
-          if [ -z "$APP_PATH" ]; then
-            xcodebuild -project src-tauri/gen/apple/codedrop-app.xcodeproj \
-              -scheme codedrop-app_iOS \
-              -configuration release \
-              -sdk iphoneos \
-              -derivedDataPath src-tauri/gen/apple/build/DerivedData \
-              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-              build
-            APP_PATH=$(find src-tauri/gen/apple/build/DerivedData -name "*.app" -type d | head -n 1)
-          fi
+          echo "Found app bundle: $APP_PATH"
+          test -n "$APP_PATH"
+          rm -rf Payload
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          zip -r "../CodeDrop-${{ inputs.tag || github.ref_name }}-ios-unsigned.ipa" Payload
+          TAG="${{ inputs.tag || github.ref_name }}"
+          zip -r "../CodeDrop-${TAG#v}-ios-unsigned.ipa" Payload
 
       - name: Upload unsigned iOS IPA to Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          IPA="CodeDrop-${TAG}-ios-unsigned.ipa"
-          if [ -f "$IPA" ]; then
-            gh release upload "$TAG" "$IPA" --clobber
-          fi
+          IPA="CodeDrop-${TAG#v}-ios-unsigned.ipa"
+          test -f "$IPA"
+          gh release upload "$TAG" "$IPA" --clobber
