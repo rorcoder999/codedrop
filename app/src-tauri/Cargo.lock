@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "codedrop-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "codedrop-core",
  "dirs 6.0.0",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "codedrop-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "axum-server",

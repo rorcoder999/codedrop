@@ -13,14 +13,16 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
+use futures_util::StreamExt;
 use rand::Rng;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::sync::mpsc;
 use tokio_util::io::ReaderStream;
 
@@ -43,6 +45,10 @@ pub struct WebShareConfig {
     pub max_downloads: Option<u32>,
     /// Auto-expire after this many seconds (`None` = no time limit).
     pub expires_in_secs: Option<u64>,
+    /// Allow visitors to upload files back to this device from the browser.
+    pub allow_upload: bool,
+    /// Directory where browser-uploaded files are saved.
+    pub upload_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,12 +66,14 @@ pub struct WebShareInfo {
     pub expires_in_secs: Option<u64>,
     pub file_count: usize,
     pub total_bytes: u64,
+    pub allow_upload: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WebShareEvent {
     Updated { downloads: u32, max_downloads: Option<u32> },
+    Uploaded { filename: String, path: String, size: u64 },
     Ended { reason: String },
 }
 
@@ -80,6 +88,8 @@ struct ShareState {
     downloads: AtomicU32,
     deadline: Option<Instant>,
     closed: AtomicBool,
+    allow_upload: bool,
+    upload_dir: PathBuf,
     http_handle: axum_server::Handle<SocketAddr>,
     events: WebShareTx,
 }
@@ -243,6 +253,8 @@ pub async fn start(
         downloads: AtomicU32::new(0),
         deadline,
         closed: AtomicBool::new(false),
+        allow_upload: cfg.allow_upload,
+        upload_dir: cfg.upload_dir,
         http_handle: http_handle.clone(),
         events,
     });
@@ -250,6 +262,8 @@ pub async fn start(
     let app = Router::new()
         .route("/s/{token}", get(serve_page))
         .route("/s/{token}/d/{idx}", get(serve_file))
+        .route("/s/{token}/zip", get(serve_zip))
+        .route("/s/{token}/upload", post(serve_upload))
         .with_state(state.clone());
 
     let task = if use_local_tls {
@@ -315,6 +329,7 @@ pub async fn start(
         expires_in_secs: cfg.expires_in_secs,
         file_count,
         total_bytes,
+        allow_upload: cfg.allow_upload,
     };
 
     Ok(WebShareHandle { info, state, task, expiry_task, tunnel })
@@ -323,6 +338,7 @@ pub async fn start(
 #[derive(Deserialize)]
 struct PinQuery {
     pin: Option<String>,
+    name: Option<String>,
 }
 
 fn escape_html(s: &str) -> String {
@@ -409,14 +425,93 @@ button{{width:100%;padding:12px;border-radius:10px;border:none;background:#3b82f
 
     let mut rows = String::new();
     for (idx, f) in state.out.offer.files.iter().enumerate() {
-        rows.push_str(&format!(
-            r#"<div class="row"><div class="meta"><div class="name">{}</div><div class="sz">{}</div></div><a class="dl" href="/s/{}/d/{idx}{}">Download</a></div>"#,
-            escape_html(&f.path),
-            human_bytes(f.size),
-            state.token,
-            pin_qs
-        ));
+        let display_name = f
+            .path
+            .strip_prefix(".codedrop-note-")
+            .unwrap_or(&f.path);
+        let is_text_note = (f.path.to_lowercase().ends_with(".txt")
+            || f.path.starts_with(".codedrop-note-"))
+            && f.size <= 131_072;
+        let inline_text = if is_text_note {
+            state
+                .out
+                .sources
+                .get(idx)
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| String::from_utf8(b).ok())
+        } else {
+            None
+        };
+        if let Some(txt) = inline_text {
+            rows.push_str(&format!(
+                r#"<div class="row col"><div class="row-top"><div class="meta"><div class="name">{}</div><div class="sz">{} · Text note</div></div><div class="btns"><button class="cp" type="button" onclick="copyNote(this,'note-{idx}')">Copy text</button><a class="dl" href="/s/{}/d/{idx}{}">Download</a></div></div><pre class="note" id="note-{idx}">{}</pre></div>"#,
+                escape_html(display_name),
+                human_bytes(f.size),
+                state.token,
+                pin_qs,
+                escape_html(&txt)
+            ));
+        } else {
+            rows.push_str(&format!(
+                r#"<div class="row"><div class="meta"><div class="name">{}</div><div class="sz">{}</div></div><a class="dl" href="/s/{}/d/{idx}{}">Download</a></div>"#,
+                escape_html(display_name),
+                human_bytes(f.size),
+                state.token,
+                pin_qs
+            ));
+        }
     }
+
+    let zip_btn = if state.out.offer.files.len() > 1 {
+        format!(
+            r#"<a class="zip-btn" href="/s/{}/zip{}">Download All (.zip)</a>"#,
+            state.token, pin_qs
+        )
+    } else {
+        String::new()
+    };
+
+    let upload_box = if state.allow_upload {
+        let pin_js = state.pin.as_deref().unwrap_or("");
+        format!(
+            r#"<div class="upload-box" id="up-box">
+<div class="up-title">Send files back to sender</div>
+<label class="up-btn">Choose files to upload<input id="up-input" type="file" multiple hidden></label>
+<div class="up-status" id="up-status">Or drag &amp; drop files here</div>
+</div>
+<script>
+(function(){{
+  const box=document.getElementById('up-box');
+  const inp=document.getElementById('up-input');
+  const st=document.getElementById('up-status');
+  const tok={token_js};
+  const pin={pin_val};
+  async function uploadFiles(files){{
+    for(const f of files){{
+      st.textContent='Uploading '+f.name+'…';
+      try{{
+        const q=new URLSearchParams({{name:f.name}});
+        if(pin)q.set('pin',pin);
+        const r=await fetch('/s/'+tok+'/upload?'+q.toString(),{{method:'POST',body:f}});
+        if(!r.ok)throw new Error('HTTP '+r.status);
+        st.textContent='Uploaded '+f.name+' ✓';
+      }}catch(e){{
+        st.textContent='Failed '+f.name+': '+e.message;
+      }}
+    }}
+  }}
+  inp.addEventListener('change',()=>{{if(inp.files.length)uploadFiles(inp.files);}});
+  box.addEventListener('dragover',(e)=>{{e.preventDefault();box.classList.add('drag');}});
+  box.addEventListener('dragleave',()=>box.classList.remove('drag'));
+  box.addEventListener('drop',(e)=>{{e.preventDefault();box.classList.remove('drag');if(e.dataTransfer.files.length)uploadFiles(e.dataTransfer.files);}});
+}})();
+</script>"#,
+            token_js = serde_json::to_string(&state.token).unwrap_or_else(|_| "\"\"".into()),
+            pin_val = serde_json::to_string(pin_js).unwrap_or_else(|_| "\"\"".into()),
+        )
+    } else {
+        String::new()
+    };
 
     let html = format!(
         r#"<!doctype html>
@@ -424,20 +519,42 @@ button{{width:100%;padding:12px;border-radius:10px;border:none;background:#3b82f
 <title>CodeDrop — Shared Files</title>
 <style>
 *{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#000;color:#fff;padding:16px}}
-.card{{max-width:480px;width:100%;background:#0a0a0c;border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:22px}}
+.card{{max-width:500px;width:100%;background:#0a0a0c;border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:22px}}
 .hdr{{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px}}
 .title{{font-size:19px;font-weight:700}}.sub{{color:#9498a4;font-size:13px}}
 .pill{{background:#151518;border:1px solid rgba(255,255,255,.1);color:#10b981;font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;white-space:nowrap}}
+.zip-btn{{display:block;width:100%;text-align:center;background:#10b981;color:#000;text-decoration:none;font-weight:700;font-size:14px;padding:11px;border-radius:10px;margin-bottom:12px}}
 .list{{display:flex;flex-direction:column;gap:8px}}
 .row{{display:flex;align-items:center;justify-content:space-between;gap:10px;background:#151518;border:1px solid rgba(255,255,255,.08);border-radius:12px;padding:10px 12px}}
+.row.col{{flex-direction:column;align-items:stretch}}
+.row-top{{display:flex;align-items:center;justify-content:space-between;gap:8px}}
+.btns{{display:flex;align-items:center;gap:6px;flex-shrink:0}}
 .meta{{min-width:0;flex:1}}.name{{font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.sz{{color:#9498a4;font-size:12px}}
 .dl{{background:#3b82f6;color:#fff;text-decoration:none;font-weight:600;font-size:13px;padding:8px 14px;border-radius:9px;flex-shrink:0}}
+.cp{{background:#232730;color:#fff;border:1px solid rgba(255,255,255,.14);font-weight:600;font-size:12.5px;padding:8px 11px;border-radius:9px;cursor:pointer}}
+.note{{margin:8px 0 0;padding:10px;border-radius:8px;background:#0a0a0c;border:1px solid rgba(255,255,255,.08);color:#e5e7eb;font-size:12.5px;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Consolas,monospace}}
+.upload-box{{margin-top:14px;border:1.5px dashed rgba(255,255,255,.18);border-radius:12px;padding:14px;text-align:center;background:#111216}}
+.upload-box.drag{{border-color:#3b82f6;background:rgba(59,130,246,.08)}}
+.up-title{{font-size:13.5px;font-weight:600;margin-bottom:8px}}
+.up-btn{{display:inline-block;background:#3b82f6;color:#fff;padding:8px 14px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer}}
+.up-status{{color:#9498a4;font-size:12px;margin-top:8px}}
 .foot{{margin-top:14px;text-align:center;color:#9498a4;font-size:12px}}
 </style></head><body><div class="card">
 <div class="hdr"><div><div class="title">{}</div><div class="sub">{} file{} · {}</div></div><span class="pill">{}</span></div>
+{zip_btn}
 <div class="list">{rows}</div>
+{upload_box}
 <div class="foot">Served directly from the sender&rsquo;s device via CodeDrop</div>
-</div></body></html>"#,
+</div>
+<script>
+function copyNote(btn,id){{
+  const el=document.getElementById(id);
+  if(!el)return;
+  navigator.clipboard.writeText(el.textContent).then(()=>{{
+    const old=btn.textContent;btn.textContent='Copied!';setTimeout(()=>btn.textContent=old,1500);
+  }});
+}}
+</script></body></html>"#,
         escape_html(&state.device_name),
         state.out.offer.files.len(),
         if state.out.offer.files.len() == 1 { "" } else { "s" },
@@ -448,35 +565,45 @@ button{{width:100%;padding:12px;border-radius:10px;border:none;background:#3b82f
     Html(html).into_response()
 }
 
-async fn serve_file(
-    State(state): State<Arc<ShareState>>,
-    AxumPath((token, idx)): AxumPath<(String, usize)>,
-    Query(q): Query<PinQuery>,
-) -> Response {
-    if token != state.token {
-        return StatusCode::NOT_FOUND.into_response();
+/// Parses an HTTP `Range: bytes=<start>-<end?>` header against `total`.
+fn parse_range(raw: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') || total == 0 {
+        return None;
     }
-    if state.is_expired() {
-        return StatusCode::GONE.into_response();
-    }
-    if let Some(expected_pin) = &state.pin {
-        if q.pin.as_deref() != Some(expected_pin.as_str()) {
-            return StatusCode::UNAUTHORIZED.into_response();
+    let (s, e) = spec.split_once('-')?;
+    if s.is_empty() {
+        let suffix: u64 = e.parse().ok()?;
+        if suffix == 0 {
+            return None;
         }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
     }
-    let Some(source) = state.out.sources.get(idx) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let start: u64 = s.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if e.is_empty() {
+        total - 1
+    } else {
+        e.parse::<u64>().ok()?.min(total - 1)
     };
-    let Some(entry) = state.out.offer.files.get(idx) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
 
-    // Enforce custom download limit atomically
+fn check_and_count_download(state: &Arc<ShareState>, count_it: bool) -> Result<(), Response> {
+    if !count_it {
+        return Ok(());
+    }
     if let Some(max) = state.max_downloads {
         let mut cur = state.downloads.load(Ordering::SeqCst);
         loop {
             if cur >= max {
-                return (StatusCode::GONE, "Download limit reached").into_response();
+                return Err((StatusCode::GONE, "Download limit reached").into_response());
             }
             match state.downloads.compare_exchange(
                 cur,
@@ -498,13 +625,49 @@ async fn serve_file(
         max_downloads: state.max_downloads,
     });
 
-    let file = match tokio::fs::File::open(source).await {
+    if state.max_downloads.is_some_and(|max| now_count >= max) {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            st.close_with("Download limit reached.");
+        });
+    }
+    Ok(())
+}
+
+async fn serve_file(
+    State(state): State<Arc<ShareState>>,
+    AxumPath((token, idx)): AxumPath<(String, usize)>,
+    Query(q): Query<PinQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if token != state.token {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if state.is_expired() {
+        return StatusCode::GONE.into_response();
+    }
+    if let Some(expected_pin) = &state.pin {
+        if q.pin.as_deref() != Some(expected_pin.as_str()) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    let Some(source) = state.out.sources.get(idx) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(entry) = state.out.offer.files.get(idx) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mut file = match tokio::fs::File::open(source).await {
         Ok(f) => f,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
     let size = file.metadata().await.map(|m| m.len()).unwrap_or(entry.size);
     let filename = entry
         .path
+        .strip_prefix(".codedrop-note-")
+        .unwrap_or(&entry.path)
         .rsplit('/')
         .next()
         .unwrap_or(&entry.path)
@@ -513,28 +676,320 @@ async fn serve_file(
         .first_or_octet_stream()
         .to_string();
 
-    if state.max_downloads.is_some_and(|max| now_count >= max) {
-        let st = state.clone();
-        tokio::spawn(async move {
-            // Give the final stream a moment to start before graceful shutdown
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            st.close_with("Download limit reached.");
-        });
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok());
+
+    if let Some(rh) = range_header {
+        let Some((start, end)) = parse_range(rh, size) else {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{size}"))],
+            )
+                .into_response();
+        };
+        if let Err(resp) = check_and_count_download(&state, start == 0) {
+            return resp;
+        }
+        if file.seek(SeekFrom::Start(start)).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let len = end - start + 1;
+        let stream = ReaderStream::with_capacity(file.take(len), 256 * 1024);
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CONTENT_LENGTH, len.to_string()),
+                (header::ACCEPT_RANGES, "bytes".into()),
+                (header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}")),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{filename}\""),
+                ),
+            ],
+            Body::from_stream(stream),
+        )
+            .into_response();
+    }
+
+    if let Err(resp) = check_and_count_download(&state, true) {
+        return resp;
     }
 
     let stream = ReaderStream::with_capacity(file, 256 * 1024);
-    let body = Body::from_stream(stream);
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, mime),
             (header::CONTENT_LENGTH, size.to_string()),
+            (header::ACCEPT_RANGES, "bytes".into()),
             (
                 header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{filename}\""),
             ),
         ],
-        body,
+        Body::from_stream(stream),
     )
         .into_response()
+}
+
+/// Standard IEEE CRC-32 update for zero-dependency streaming ZIP generation.
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Streams all shared files as a STORED (method 0) `.zip` archive with zero temp files.
+async fn serve_zip(
+    State(state): State<Arc<ShareState>>,
+    AxumPath(token): AxumPath<String>,
+    Query(q): Query<PinQuery>,
+) -> Response {
+    if token != state.token {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if state.is_expired() {
+        return StatusCode::GONE.into_response();
+    }
+    if let Some(expected_pin) = &state.pin {
+        if q.pin.as_deref() != Some(expected_pin.as_str()) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    if let Err(resp) = check_and_count_download(&state, true) {
+        return resp;
+    }
+
+    let (writer, reader) = tokio::io::duplex(256 * 1024);
+    let entries: Vec<(String, PathBuf)> = state
+        .out
+        .offer
+        .files
+        .iter()
+        .zip(state.out.sources.iter())
+        .map(|(f, s)| {
+            let name = f
+                .path
+                .strip_prefix(".codedrop-note-")
+                .unwrap_or(&f.path)
+                .replace('\\', "/");
+            (name, s.clone())
+        })
+        .collect();
+
+    tokio::spawn(async move {
+        let mut w = writer;
+        let mut central: Vec<(Vec<u8>, u32, u32, u32)> = Vec::with_capacity(entries.len());
+        let mut offset: u32 = 0;
+        let mut buf = vec![0u8; 256 * 1024];
+
+        for (name, path) in entries {
+            let Ok(mut file) = tokio::fs::File::open(&path).await else {
+                continue;
+            };
+            let name_bytes = name.as_bytes();
+            let local_offset = offset;
+            let mut lfh = Vec::with_capacity(30 + name_bytes.len());
+            lfh.extend_from_slice(&0x0403_4b50u32.to_le_bytes()); // Local file header sig
+            lfh.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            lfh.extend_from_slice(&0x0808u16.to_le_bytes()); // flags: data descriptor + UTF-8
+            lfh.extend_from_slice(&0u16.to_le_bytes()); // method 0 (STORE)
+            lfh.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            lfh.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            lfh.extend_from_slice(&0u32.to_le_bytes()); // crc32 (in descriptor)
+            lfh.extend_from_slice(&0u32.to_le_bytes()); // comp size
+            lfh.extend_from_slice(&0u32.to_le_bytes()); // uncomp size
+            lfh.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            lfh.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            lfh.extend_from_slice(name_bytes);
+            if w.write_all(&lfh).await.is_err() {
+                return;
+            }
+            offset = offset.wrapping_add(lfh.len() as u32);
+
+            let mut crc = 0u32;
+            let mut written: u32 = 0;
+            loop {
+                let n = match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                crc = crc32_update(crc, &buf[..n]);
+                if w.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+                written = written.wrapping_add(n as u32);
+                offset = offset.wrapping_add(n as u32);
+            }
+
+            // Data descriptor
+            let mut dd = Vec::with_capacity(16);
+            dd.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+            dd.extend_from_slice(&crc.to_le_bytes());
+            dd.extend_from_slice(&written.to_le_bytes());
+            dd.extend_from_slice(&written.to_le_bytes());
+            if w.write_all(&dd).await.is_err() {
+                return;
+            }
+            offset = offset.wrapping_add(dd.len() as u32);
+            central.push((name_bytes.to_vec(), crc, written, local_offset));
+        }
+
+        let cd_start = offset;
+        let count = central.len() as u16;
+        let mut cd_size: u32 = 0;
+        for (name_bytes, crc, sz, local_offset) in central {
+            let mut cdh = Vec::with_capacity(46 + name_bytes.len());
+            cdh.extend_from_slice(&0x0201_4b50u32.to_le_bytes()); // Central dir header sig
+            cdh.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            cdh.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cdh.extend_from_slice(&0x0808u16.to_le_bytes()); // flags
+            cdh.extend_from_slice(&0u16.to_le_bytes()); // method STORE
+            cdh.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            cdh.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            cdh.extend_from_slice(&crc.to_le_bytes());
+            cdh.extend_from_slice(&sz.to_le_bytes());
+            cdh.extend_from_slice(&sz.to_le_bytes());
+            cdh.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cdh.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            cdh.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cdh.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            cdh.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            cdh.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            cdh.extend_from_slice(&local_offset.to_le_bytes());
+            cdh.extend_from_slice(&name_bytes);
+            if w.write_all(&cdh).await.is_err() {
+                return;
+            }
+            cd_size = cd_size.wrapping_add(cdh.len() as u32);
+        }
+
+        let mut eocd = Vec::with_capacity(22);
+        eocd.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        eocd.extend_from_slice(&count.to_le_bytes());
+        eocd.extend_from_slice(&count.to_le_bytes());
+        eocd.extend_from_slice(&cd_size.to_le_bytes());
+        eocd.extend_from_slice(&cd_start.to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        let _ = w.write_all(&eocd).await;
+    });
+
+    let stream = ReaderStream::with_capacity(reader, 256 * 1024);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/zip"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"CodeDrop-files.zip\"",
+            ),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+fn sanitize_upload_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("upload.bin");
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "upload.bin".to_string()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+fn unique_dest_path(dir: &std::path::Path, filename: &str) -> (PathBuf, String) {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return (candidate, filename.to_string());
+    }
+    let (stem, ext) = match filename.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (filename, String::new()),
+    };
+    for i in 1..10_000u32 {
+        let name = format!("{stem} ({i}){ext}");
+        let p = dir.join(&name);
+        if !p.exists() {
+            return (p, name);
+        }
+    }
+    let name = format!("{}-{}", random_token(), filename);
+    (dir.join(&name), name)
+}
+
+async fn serve_upload(
+    State(state): State<Arc<ShareState>>,
+    AxumPath(token): AxumPath<String>,
+    Query(q): Query<PinQuery>,
+    body: Body,
+) -> Response {
+    if token != state.token || !state.allow_upload {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if state.is_expired() {
+        return StatusCode::GONE.into_response();
+    }
+    if let Some(expected_pin) = &state.pin {
+        if q.pin.as_deref() != Some(expected_pin.as_str()) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    let safe_name = sanitize_upload_name(q.name.as_deref().unwrap_or("upload.bin"));
+    if tokio::fs::create_dir_all(&state.upload_dir).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let (dest, final_name) = unique_dest_path(&state.upload_dir, &safe_name);
+    let mut file = match tokio::fs::File::create(&dest).await {
+        Ok(f) => f,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    let mut stream = body.into_data_stream();
+    let mut total: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(_) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&dest).await;
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+        };
+        if file.write_all(&bytes).await.is_err() {
+            drop(file);
+            let _ = tokio::fs::remove_file(&dest).await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        total = total.saturating_add(bytes.len() as u64);
+    }
+    if file.flush().await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let _ = state.events.send(WebShareEvent::Uploaded {
+        filename: final_name,
+        path: dest.to_string_lossy().into_owned(),
+        size: total,
+    });
+    (StatusCode::OK, "Uploaded").into_response()
 }

@@ -39,6 +39,8 @@ pub struct Settings {
     pub relay_url: String,
     pub theme: String, // "system" | "dark" | "black" | "light"
     pub nearby_visible: bool,
+    #[serde(default)]
+    pub trusted_fingerprints: Vec<String>,
 }
 
 impl Settings {
@@ -51,6 +53,7 @@ impl Settings {
             relay_url: String::new(),
             theme: "system".into(),
             nearby_visible: true,
+            trusted_fingerprints: Vec::new(),
         }
     }
 }

@@ -2,7 +2,7 @@
 
 [package]
 name = "codedrop-app"
-version = "0.1.0"
+version = "0.2.0"
 description = "Direct device-to-device file transfer by code or nearby Wi-Fi"
 authors = ["CodeDrop"]
 edition = "2021"
@@ -40,7 +40,7 @@ tauri-plugin-single-instance = "2"
 jni = "0.21"
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true

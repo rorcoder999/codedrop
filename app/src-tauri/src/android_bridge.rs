@@ -141,6 +141,63 @@ mod imp {
             }
         })
     }
+
+    pub fn take_pending_shared_uris() -> Vec<String> {
+        with_activity(|env, activity| {
+            let val = env
+                .call_method(
+                    activity,
+                    "takePendingSharedUris",
+                    "()[Ljava/lang/String;",
+                    &[],
+                )
+                .map_err(|e| e.to_string())?;
+            let obj = val.l().map_err(|e| e.to_string())?;
+            if obj.is_null() {
+                return Ok(Vec::new());
+            }
+            let arr = jni::objects::JObjectArray::from(obj);
+            let len = env.get_array_length(&arr).map_err(|e| e.to_string())?;
+            let mut out = Vec::with_capacity(len.max(0) as usize);
+            for i in 0..len {
+                if let Ok(elem) = env.get_object_array_element(&arr, i) {
+                    if !elem.is_null() {
+                        let jstr = JString::from(elem);
+                        if let Ok(s) = env.get_string(&jstr) {
+                            let rs: String = s.into();
+                            if !rs.is_empty() {
+                                out.push(rs);
+                            }
+                        };
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn take_pending_shared_text() -> Option<String> {
+        with_activity(|env, activity| {
+            let val = env
+                .call_method(
+                    activity,
+                    "takePendingSharedText",
+                    "()Ljava/lang/String;",
+                    &[],
+                )
+                .map_err(|e| e.to_string())?;
+            let obj = val.l().map_err(|e| e.to_string())?;
+            if obj.is_null() {
+                return Ok(String::new());
+            }
+            let jstr = JString::from(obj);
+            let rs: String = env.get_string(&jstr).map_err(|e| e.to_string())?.into();
+            Ok(rs)
+        })
+        .ok()
+        .filter(|s| !s.is_empty())
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -161,9 +218,18 @@ mod imp {
     pub fn export_to_downloads(_src_path: &str, _rel_path: &str) -> Result<(), String> {
         Ok(())
     }
+
+    pub fn take_pending_shared_uris() -> Vec<String> {
+        Vec::new()
+    }
+
+    pub fn take_pending_shared_text() -> Option<String> {
+        None
+    }
 }
 
 #[allow(unused_imports)]
 pub use imp::{
     export_to_downloads, get_content_display_name, get_content_size, get_device_model,
+    take_pending_shared_text, take_pending_shared_uris,
 };

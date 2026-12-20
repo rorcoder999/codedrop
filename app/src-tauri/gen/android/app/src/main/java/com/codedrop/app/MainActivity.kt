@@ -23,6 +23,9 @@ import java.io.FileOutputStream
 
 class MainActivity : TauriActivity() {
   private var multicastLock: WifiManager.MulticastLock? = null
+  private val pendingSharedLock = Any()
+  private val pendingSharedUris = mutableListOf<String>()
+  private var pendingSharedText: String? = null
 
   private external fun nativeInitBridge()
 
@@ -32,9 +35,72 @@ class MainActivity : TauriActivity() {
     try {
       nativeInitBridge()
     } catch (_: Throwable) {}
+    captureShareIntent(intent)
     requestNotificationPermissionIfNeeded()
     acquireMulticastLock()
     startKeepAliveService()
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    captureShareIntent(intent)
+  }
+
+  private fun captureShareIntent(intent: Intent?) {
+    if (intent == null) return
+    val action = intent.action ?: return
+    if (action == Intent.ACTION_SEND) {
+      val stream = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+      } else {
+        @Suppress("DEPRECATION")
+        intent.getParcelableExtra(Intent.EXTRA_STREAM)
+      }
+      synchronized(pendingSharedLock) {
+        if (stream != null) {
+          pendingSharedUris.add(stream.toString())
+        } else {
+          val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+          if (!text.isNullOrBlank()) {
+            pendingSharedText = text
+          }
+        }
+      }
+    } else if (action == Intent.ACTION_SEND_MULTIPLE) {
+      val streams = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+      } else {
+        @Suppress("DEPRECATION")
+        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+      }
+      if (!streams.isNullOrEmpty()) {
+        synchronized(pendingSharedLock) {
+          for (u in streams) {
+            if (u != null) pendingSharedUris.add(u.toString())
+          }
+        }
+      }
+    }
+  }
+
+  /** Called from Rust via JNI to drain shared content:// URIs from Android Share Sheet. */
+  fun takePendingSharedUris(): Array<String> {
+    synchronized(pendingSharedLock) {
+      if (pendingSharedUris.isEmpty()) return emptyArray()
+      val arr = pendingSharedUris.toTypedArray()
+      pendingSharedUris.clear()
+      return arr
+    }
+  }
+
+  /** Called from Rust via JNI to drain shared text from Android Share Sheet. */
+  fun takePendingSharedText(): String {
+    synchronized(pendingSharedLock) {
+      val t = pendingSharedText ?: ""
+      pendingSharedText = null
+      return t
+    }
   }
 
   private fun requestNotificationPermissionIfNeeded() {

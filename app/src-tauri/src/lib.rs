@@ -78,9 +78,17 @@ pub struct OfferFileDto {
 pub struct OfferDto {
     pub mode: String, // "code" | "nearby"
     pub sender_name: String,
+    pub fingerprint: String,
     pub is_codedrop: bool,
     pub files: Vec<OfferFileDto>,
     pub total_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSharedDto {
+    pub paths: Vec<String>,
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +111,7 @@ enum UiEvent {
     Progress { done: u64, total: u64, bytes_per_sec: u64 },
     FileFinished { path: String },
     FileFailed { path: String, reason: String },
+    TextReceived { title: String, text: String, sender: String },
     Reconnecting,
     Receivers { active: u32, completed: u32 },
     Finished,
@@ -152,6 +161,30 @@ async fn finalize_received_file(staging_dir: &Path, rel_path: &str) -> Result<()
         let _ = (staging_dir, rel_path);
         Ok(())
     }
+}
+
+/// If a received file is a CodeDrop text/clipboard note (`.codedrop-note-*`),
+/// reads its UTF-8 content, deletes the file immediately (zero storage), and returns `(title, text)`.
+fn try_consume_text_note(staging_dir: &Path, rel_path: &str) -> Option<(String, String)> {
+    let base = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    if !base.starts_with(".codedrop-note-") {
+        return None;
+    }
+    let full = staging_dir.join(rel_path);
+    let meta = fs::metadata(&full).ok()?;
+    if meta.len() > 262_144 {
+        return None;
+    }
+    let bytes = fs::read(&full).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let _ = fs::remove_file(&full);
+    let title = base
+        .strip_prefix(".codedrop-note-")
+        .unwrap_or("Note")
+        .strip_suffix(".txt")
+        .unwrap_or(base)
+        .to_string();
+    Some((title, text))
 }
 
 fn extract_name_from_uri_or_path(raw: &str) -> String {
@@ -387,9 +420,11 @@ async fn start_nearby_inner(app: AppHandle, state: Arc<AppState>) -> Result<(), 
                 }
                 NearbyEvent::Incoming(req) => {
                     let total_size: u64 = req.files.iter().map(|f| f.size).sum();
+                    let fp = req.from.fingerprint.clone();
                     let dto = OfferDto {
                         mode: "nearby".into(),
                         sender_name: req.from.alias.clone(),
+                        fingerprint: fp.clone(),
                         is_codedrop: req.is_codedrop(),
                         files: req
                             .files
@@ -401,11 +436,18 @@ async fn start_nearby_inner(app: AppHandle, state: Arc<AppState>) -> Result<(), 
                             .collect(),
                         total_size,
                     };
-                    {
-                        let mut pending = state_clone.pending_nearby_offer.lock().await;
-                        *pending = Some(req);
+                    let settings = load_settings(&state_clone.data_dir);
+                    let is_trusted = !fp.is_empty() && settings.trusted_fingerprints.contains(&fp);
+                    if is_trusted {
+                        let _ = app_clone.emit("nearby-auto-accepted", dto);
+                        let _ = accept_nearby_request(app_clone.clone(), state_clone.clone(), req).await;
+                    } else {
+                        {
+                            let mut pending = state_clone.pending_nearby_offer.lock().await;
+                            *pending = Some(req);
+                        }
+                        let _ = app_clone.emit("incoming-offer", dto);
                     }
-                    let _ = app_clone.emit("incoming-offer", dto);
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if let Some(w) = app_clone.get_webview_window("main") {
                         let _ = w.unminimize();
@@ -529,6 +571,69 @@ async fn get_nearby_error(state: State<'_, Arc<AppState>>) -> Result<Option<Stri
 #[tauri::command]
 async fn take_pending_deep_link(state: State<'_, Arc<AppState>>) -> Result<Option<String>, String> {
     Ok(state.pending_deep_link.lock().await.take())
+}
+
+#[tauri::command]
+async fn take_pending_shared(state: State<'_, Arc<AppState>>) -> Result<PendingSharedDto, String> {
+    let mut paths = {
+        let mut g = state.pending_send_paths.lock().await;
+        std::mem::take(&mut *g)
+    };
+    let mut text = state.pending_send_text.lock().await.take();
+
+    let android_uris = android_bridge::take_pending_shared_uris();
+    paths.extend(android_uris);
+    if text.is_none() {
+        text = android_bridge::take_pending_shared_text();
+    }
+    Ok(PendingSharedDto { paths, text })
+}
+
+#[tauri::command]
+fn toggle_trusted_device(
+    state: State<'_, Arc<AppState>>,
+    fingerprint: String,
+) -> Result<Vec<String>, String> {
+    let fp = fingerprint.trim().to_string();
+    if fp.is_empty() {
+        return Err("Invalid device fingerprint.".into());
+    }
+    let mut s = load_settings(&state.data_dir);
+    if let Some(pos) = s.trusted_fingerprints.iter().position(|x| x == &fp) {
+        s.trusted_fingerprints.remove(pos);
+    } else {
+        s.trusted_fingerprints.push(fp);
+    }
+    storage_save_settings(&state.data_dir, &s)?;
+    Ok(s.trusted_fingerprints)
+}
+
+#[tauri::command]
+async fn save_text_note(
+    state: State<'_, Arc<AppState>>,
+    title: String,
+    text: String,
+) -> Result<String, String> {
+    let settings = load_settings(&state.data_dir);
+    let dest = receive_staging_dir(&state.data_dir, &settings);
+    fs::create_dir_all(&dest).map_err(|e| format!("Could not create download folder: {e}"))?;
+    let base = title.trim();
+    let raw_name = if base.is_empty() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("note-{ts}.txt")
+    } else if base.ends_with(".txt") {
+        base.to_string()
+    } else {
+        format!("{base}.txt")
+    };
+    let name = sanitize_staged_filename(&raw_name);
+    let path = dest.join(&name);
+    fs::write(&path, text.as_bytes()).map_err(|e| format!("Could not save note: {e}"))?;
+    finalize_received_file(&dest, &name).await?;
+    Ok(name)
 }
 
 #[tauri::command]
@@ -721,12 +826,11 @@ async fn nearby_send(
     Ok(())
 }
 
-#[tauri::command]
-async fn nearby_accept(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let req = {
-        let mut p = state.pending_nearby_offer.lock().await;
-        p.take().ok_or("No pending nearby request.")?
-    };
+async fn accept_nearby_request(
+    app: AppHandle,
+    state: Arc<AppState>,
+    req: codedrop_core::localsend::IncomingRequest,
+) -> Result<(), String> {
     let settings = load_settings(&state.data_dir);
     let dest = receive_staging_dir(&state.data_dir, &settings);
     fs::create_dir_all(&dest).map_err(|e| format!("Could not create download folder: {e}"))?;
@@ -745,23 +849,35 @@ async fn nearby_accept(app: AppHandle, state: State<'_, Arc<AppState>>) -> Resul
     let (tx, mut rx) = unbounded_channel();
     req.accept(dest.clone(), tx, cancel.clone());
 
-    let state_arc = state.inner().clone();
+    let state_arc = state.clone();
+    let sender_for_note = sender_name.clone();
     tauri::async_runtime::spawn(async move {
         let mut any_failed = false;
         while let Some(ev) = rx.recv().await {
             match ev {
                 Event::FileFinished { path } => {
-                    match finalize_received_file(&dest, &path).await {
-                        Ok(()) => emit_core_event(&app, Event::FileFinished { path }),
-                        Err(e) => {
-                            any_failed = true;
-                            emit_core_event(
-                                &app,
-                                Event::FileFailed {
-                                    path,
-                                    reason: format!("Saved locally, export failed: {e}"),
-                                },
-                            );
+                    if let Some((title, text)) = try_consume_text_note(&dest, &path) {
+                        let _ = app.emit(
+                            "transfer-event",
+                            UiEvent::TextReceived {
+                                title,
+                                text,
+                                sender: sender_for_note.clone(),
+                            },
+                        );
+                    } else {
+                        match finalize_received_file(&dest, &path).await {
+                            Ok(()) => emit_core_event(&app, Event::FileFinished { path }),
+                            Err(e) => {
+                                any_failed = true;
+                                emit_core_event(
+                                    &app,
+                                    Event::FileFailed {
+                                        path,
+                                        reason: format!("Saved locally, export failed: {e}"),
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -789,6 +905,15 @@ async fn nearby_accept(app: AppHandle, state: State<'_, Arc<AppState>>) -> Resul
     });
 
     Ok(())
+}
+
+#[tauri::command]
+async fn nearby_accept(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let req = {
+        let mut p = state.pending_nearby_offer.lock().await;
+        p.take().ok_or("No pending offer.")?
+    };
+    accept_nearby_request(app, state.inner().clone(), req).await
 }
 
 #[tauri::command]
@@ -985,6 +1110,7 @@ async fn code_receive(state: State<'_, Arc<AppState>>, input: String) -> Result<
     let dto = OfferDto {
         mode: "code".into(),
         sender_name: incoming.sender_name().to_string(),
+        fingerprint: String::new(),
         is_codedrop: true,
         files: offer
             .files
@@ -1023,22 +1149,34 @@ async fn code_accept(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<
     let (tx, mut rx) = unbounded_channel();
     let app_ev = app.clone();
     let dest_ev = dest.clone();
+    let sender_for_note = sender_name.clone();
     let ev_task = tauri::async_runtime::spawn(async move {
         let mut any_failed = false;
         while let Some(ev) = rx.recv().await {
             match ev {
                 Event::FileFinished { path } => {
-                    match finalize_received_file(&dest_ev, &path).await {
-                        Ok(()) => emit_core_event(&app_ev, Event::FileFinished { path }),
-                        Err(e) => {
-                            any_failed = true;
-                            emit_core_event(
-                                &app_ev,
-                                Event::FileFailed {
-                                    path,
-                                    reason: format!("Saved locally, export failed: {e}"),
-                                },
-                            );
+                    if let Some((title, text)) = try_consume_text_note(&dest_ev, &path) {
+                        let _ = app_ev.emit(
+                            "transfer-event",
+                            UiEvent::TextReceived {
+                                title,
+                                text,
+                                sender: sender_for_note.clone(),
+                            },
+                        );
+                    } else {
+                        match finalize_received_file(&dest_ev, &path).await {
+                            Ok(()) => emit_core_event(&app_ev, Event::FileFinished { path }),
+                            Err(e) => {
+                                any_failed = true;
+                                emit_core_event(
+                                    &app_ev,
+                                    Event::FileFailed {
+                                        path,
+                                        reason: format!("Saved locally, export failed: {e}"),
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -1124,19 +1262,23 @@ fn stage_text_item(
         .unwrap_or(0);
     let base = title.trim();
     let raw_name = if base.is_empty() {
-        format!("message-{ts}.txt")
+        format!(".codedrop-note-clipboard-{ts}.txt")
     } else if base.ends_with(".txt") {
-        base.to_string()
+        format!(".codedrop-note-{base}")
     } else {
-        format!("{base}.txt")
+        format!(".codedrop-note-{base}.txt")
     };
     let name = sanitize_staged_filename(&raw_name);
     let path = dir.join(&name);
     fs::write(&path, text.as_bytes()).map_err(|e| format!("Could not write text file: {e}"))?;
     let size = text.len() as u64;
+    let display_name = name
+        .strip_prefix(".codedrop-note-")
+        .unwrap_or(&name)
+        .to_string();
     Ok(SelectedItemDto {
         path: path.to_string_lossy().into_owned(),
-        name,
+        name: display_name,
         size,
         is_dir: false,
     })
@@ -1152,6 +1294,7 @@ async fn web_share_start(
     pin: Option<String>,
     max_downloads: Option<u32>,
     expires_in_secs: Option<u64>,
+    allow_upload: Option<bool>,
 ) -> Result<WebShareInfo, String> {
     if paths.is_empty() {
         return Err("Select at least one file or text item to share.".into());
@@ -1176,6 +1319,7 @@ async fn web_share_start(
             .map_err(|e| e.to_string())??;
 
     let settings = load_settings(&state.data_dir);
+    let upload_dir = receive_staging_dir(&state.data_dir, &settings);
     let cfg = WebShareConfig {
         device_name: settings.device_name,
         data_dir: state.data_dir.clone(),
@@ -1184,6 +1328,8 @@ async fn web_share_start(
         pin,
         max_downloads,
         expires_in_secs,
+        allow_upload: allow_upload.unwrap_or(false),
+        upload_dir,
     };
 
     let (tx, mut rx) = unbounded_channel();
@@ -1202,6 +1348,24 @@ async fn web_share_start(
     let app_ev = app.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = rx.recv().await {
+            if let codedrop_core::web_share::WebShareEvent::Uploaded {
+                ref filename,
+                ref path,
+                ..
+            } = ev
+            {
+                #[cfg(target_os = "android")]
+                {
+                    let p = path.clone();
+                    let f = filename.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        android_bridge::export_to_downloads(&p, &f)
+                    })
+                    .await;
+                }
+                #[cfg(not(target_os = "android"))]
+                let _ = (filename, path);
+            }
             let _ = app_ev.emit("web-share-event", ev);
         }
     });
@@ -1276,14 +1440,30 @@ pub fn run() {
             if let Some(state) = app.try_state::<Arc<AppState>>() {
                 let st = state.inner().clone();
                 let app_h = app.clone();
-                for arg in args.into_iter().skip(1) {
-                    if arg.starts_with("codedrop://") {
+                let mut iter = args.into_iter().skip(1);
+                let mut send_paths = Vec::new();
+                while let Some(arg) = iter.next() {
+                    if arg == "--send" {
+                        if let Some(p) = iter.next() {
+                            if !p.is_empty() {
+                                send_paths.push(p);
+                            }
+                        }
+                    } else if arg.starts_with("codedrop://") {
                         let st_c = st.clone();
                         let app_c = app_h.clone();
                         tauri::async_runtime::spawn(async move {
                             handle_incoming_deep_link(&app_c, &st_c, &arg).await;
                         });
                     }
+                }
+                if !send_paths.is_empty() {
+                    let st_s = st.clone();
+                    let app_s = app_h.clone();
+                    tauri::async_runtime::spawn(async move {
+                        st_s.pending_send_paths.lock().await.extend(send_paths);
+                        let _ = app_s.emit("incoming-share", ());
+                    });
                 }
             }
         }));
@@ -1309,9 +1489,31 @@ pub fn run() {
 
             // Clean up any leftover staged files from a previous crash
             let _ = fs::remove_dir_all(cache_dir.join("staged"));
+            let _ = fs::remove_dir_all(cache_dir.join("text"));
 
             let state = Arc::new(AppState::new(data_dir, cache_dir));
             app.manage(state.clone());
+
+            // Collect cold-start `--send <path>` arguments (Windows right-click menu)
+            {
+                let mut iter = std::env::args().skip(1);
+                let mut send_paths = Vec::new();
+                while let Some(arg) = iter.next() {
+                    if arg == "--send" {
+                        if let Some(p) = iter.next() {
+                            if !p.is_empty() {
+                                send_paths.push(p);
+                            }
+                        }
+                    }
+                }
+                if !send_paths.is_empty() {
+                    let st_s = state.clone();
+                    tauri::async_runtime::spawn(async move {
+                        st_s.pending_send_paths.lock().await.extend(send_paths);
+                    });
+                }
+            }
 
             // Auto-start Nearby mode if enabled in settings
             let handle = app.handle().clone();
@@ -1419,6 +1621,9 @@ pub fn run() {
             check_public_network,
             get_nearby_error,
             take_pending_deep_link,
+            take_pending_shared,
+            toggle_trusted_device,
+            save_text_note,
             inspect_selection,
             nearby_start,
             nearby_stop,

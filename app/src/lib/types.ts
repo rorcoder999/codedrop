@@ -5,6 +5,7 @@ export interface Settings {
   relayUrl: string;
   theme: "system" | "dark" | "black" | "light";
   nearbyVisible: boolean;
+  trustedFingerprints: string[];
 }
 
 export interface PeerDto {
@@ -25,9 +26,15 @@ export interface OfferFileDto {
 export interface OfferDto {
   mode: "code" | "nearby";
   senderName: string;
+  fingerprint: string;
   isCodedrop: boolean;
   files: OfferFileDto[];
   totalSize: number;
+}
+
+export interface PendingSharedDto {
+  paths: string[];
+  text: string | null;
 }
 
 export interface SelectedItemDto {
@@ -59,10 +66,12 @@ export interface WebShareInfo {
   expiresInSecs: number | null;
   fileCount: number;
   totalBytes: number;
+  allowUpload: boolean;
 }
 
 export type WebShareEvent =
   | { kind: "updated"; downloads: number; maxDownloads: number | null }
+  | { kind: "uploaded"; filename: string; path: string; size: number }
   | { kind: "ended"; reason: string };
 
 export type UiEvent =
@@ -74,6 +83,7 @@ export type UiEvent =
   | { kind: "progress"; done: number; total: number; bytesPerSec: number }
   | { kind: "fileFinished"; path: string }
   | { kind: "fileFailed"; path: string; reason: string }
+  | { kind: "textReceived"; title: string; text: string; sender: string }
   | { kind: "reconnecting" }
   | { kind: "receivers"; active: number; completed: number }
   | { kind: "finished" }

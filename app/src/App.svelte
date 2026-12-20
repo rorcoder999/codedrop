@@ -5,10 +5,12 @@
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open } from "@tauri-apps/plugin-dialog";
   import { writeText, readText } from "@tauri-apps/plugin-clipboard-manager";
+  import { qrToSvg } from "./lib/qr";
   import type {
     HistoryEntry,
     OfferDto,
     PeerDto,
+    PendingSharedDto,
     SelectedItemDto,
     Settings,
     UiEvent,
@@ -22,6 +24,8 @@
     formatSpeed,
     formatTimeAgo,
   } from "./lib/format";
+
+  const APP_VERSION = "0.2.0";
 
   type Tab = "send" | "receive" | "history" | "settings";
 
@@ -40,8 +44,12 @@
     relayUrl: "",
     theme: "system",
     nearbyVisible: true,
+    trustedFingerprints: [],
   });
   let history = $state<HistoryEntry[]>([]);
+  let updateAvailable = $state<string | null>(null);
+  let receivedTexts = $state<{ id: number; title: string; text: string; sender: string }[]>([]);
+  let nextTextId = 1;
 
   // Send state
   let selected = $state<SelectedItemDto[]>([]);
@@ -60,12 +68,23 @@
   let webSharePin = $state("");
   let webShareLimit = $state("5"); // "" or "0" = unlimited
   let webShareExpiryMins = $state("30"); // "0" = no limit
+  let webShareAllowUpload = $state(false);
   let webShareStarting = $state(false);
   let webShare = $state<WebShareInfo | null>(null);
+  const webShareQr = $derived(webShare ? qrToSvg(webShare.url) : "");
 
   // Code waiting state
   let multiReceiver = $state(true);
   let waitingCode = $state<{ display: string; link: string } | null>(null);
+  const codeQr = $derived(
+    waitingCode
+      ? qrToSvg(
+          waitingCode.display.length <= 16
+            ? `codedrop://receive?code=${waitingCode.display.replace(/\s+/g, "")}`
+            : waitingCode.link
+        )
+      : ""
+  );
   let codeExpiresIn = $state(600);
   let expiryInterval: ReturnType<typeof setInterval> | null = null;
 
@@ -211,6 +230,105 @@
     }
   }
 
+  async function shareClipboardDirect() {
+    try {
+      const clip = await readText();
+      if (!clip || !clip.trim()) {
+        showToast("Clipboard is empty.");
+        return;
+      }
+      const item = await invoke<SelectedItemDto>("stage_text_item", {
+        title: "clipboard",
+        text: clip,
+      });
+      selected = [...selected, item];
+      showToast("Clipboard added — pick a device, code, or link");
+    } catch {
+      showToast("Could not read clipboard");
+    }
+  }
+
+  async function copyReceivedText(text: string) {
+    try {
+      await writeText(text);
+      showToast("Copied to clipboard!");
+    } catch {
+      showToast("Could not copy text");
+    }
+  }
+
+  async function saveReceivedText(note: { id: number; title: string; text: string }) {
+    try {
+      const saved = await invoke<string>("save_text_note", {
+        title: note.title,
+        text: note.text,
+      });
+      showToast(platform === "android" ? `Saved ${saved} to Downloads/CodeDrop` : `Saved ${saved}`);
+      receivedTexts = receivedTexts.filter((n) => n.id !== note.id);
+    } catch (e) {
+      showToast(String(e));
+    }
+  }
+
+  function dismissReceivedText(id: number) {
+    receivedTexts = receivedTexts.filter((n) => n.id !== id);
+  }
+
+  async function toggleTrust(fp: string, ev?: Event) {
+    ev?.stopPropagation();
+    if (!fp) return;
+    try {
+      const updated = await invoke<string[]>("toggle_trusted_device", { fingerprint: fp });
+      settings = { ...settings, trustedFingerprints: updated };
+      showToast(updated.includes(fp) ? "Device pinned (auto-accept on)" : "Device unpinned");
+    } catch (e) {
+      showToast(String(e));
+    }
+  }
+
+  async function trustAndAcceptOffer() {
+    if (!pendingOffer) return;
+    const fp = pendingOffer.fingerprint;
+    if (fp && !settings.trustedFingerprints.includes(fp)) {
+      await toggleTrust(fp);
+    }
+    await acceptOffer();
+  }
+
+  async function consumePendingShared() {
+    try {
+      const shared = await invoke<PendingSharedDto>("take_pending_shared");
+      if (shared.paths && shared.paths.length > 0) {
+        tab = "send";
+        await addPaths(shared.paths);
+        showToast(`Added ${shared.paths.length} shared item(s)`);
+      }
+      if (shared.text && shared.text.trim()) {
+        tab = "send";
+        const item = await invoke<SelectedItemDto>("stage_text_item", {
+          title: "shared",
+          text: shared.text,
+        });
+        selected = [...selected, item];
+        showToast("Shared text ready to send");
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function isNewerVersion(latestTag: string, current: string): boolean {
+    const a = latestTag.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    const b = current.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      const av = a[i] || 0;
+      const bv = b[i] || 0;
+      if (av > bv) return true;
+      if (av < bv) return false;
+    }
+    return false;
+  }
+
   async function startWebShare() {
     if (!selected.length) {
       showToast("Choose files or add text first.");
@@ -229,6 +347,7 @@
         pin: webShareEncrypted && webSharePin.trim() ? webSharePin.trim() : null,
         maxDownloads,
         expiresInSecs,
+        allowUpload: webShareAllowUpload,
       });
       showToast(webSharePublic ? "Public internet link is live!" : "Local Wi-Fi link is live!");
     } catch (e) {
@@ -564,6 +683,13 @@
           transfer.failedFiles = [...transfer.failedFiles, { path: ev.path, reason: ev.reason }];
         }
         break;
+      case "textReceived":
+        receivedTexts = [
+          { id: nextTextId++, title: ev.title, text: ev.text, sender: ev.sender },
+          ...receivedTexts,
+        ];
+        showToast(`Text received from ${ev.sender}`);
+        break;
       case "reconnecting":
         if (transfer) {
           transfer.pathKind = "reconnecting";
@@ -647,6 +773,13 @@
         await listen<WebShareEvent>("web-share-event", (e) => {
           if (e.payload.kind === "updated" && webShare) {
             webShare = { ...webShare, downloads: e.payload.downloads };
+          } else if (e.payload.kind === "uploaded") {
+            showToast(
+              platform === "android"
+                ? `Uploaded ${e.payload.filename} to Downloads/CodeDrop`
+                : `Uploaded ${e.payload.filename}`
+            );
+            refreshHistory();
           } else if (e.payload.kind === "ended") {
             webShare = null;
             showToast(e.payload.reason);
@@ -661,6 +794,29 @@
         await listen<OfferDto>("incoming-offer", (e) => {
           pendingOffer = e.payload;
         }),
+        await listen<OfferDto>("nearby-auto-accepted", (e) => {
+          const offer = e.payload;
+          transferExpanded = true;
+          transfer = {
+            active: true,
+            direction: "receive",
+            mode: "nearby",
+            multi: false,
+            activeReceivers: 0,
+            completedReceivers: 0,
+            done: 0,
+            total: offer.totalSize,
+            bytesPerSec: 0,
+            pathKind: "nearby",
+            finishedFiles: [],
+            failedFiles: [],
+            status: "running",
+            message: `Auto-receiving from trusted ${offer.senderName}…`,
+          };
+        }),
+        await listen<void>("incoming-share", () => {
+          consumePendingShared();
+        }),
         await listen<string>("deep-link-code", (e) => {
           codeInput = e.payload;
           tab = "receive";
@@ -668,13 +824,37 @@
         })
       );
 
-      // Consume any cold-start deep link that arrived before UI mounted
+      // Consume any cold-start deep link or shared files/text
       const pendingCode = await invoke<string | null>("take_pending_deep_link");
       if (pendingCode) {
         codeInput = pendingCode;
         tab = "receive";
         startCodeReceive();
       }
+      await consumePendingShared();
+
+      const onFocus = () => {
+        consumePendingShared();
+      };
+      window.addEventListener("focus", onFocus);
+      unlistenFns.push(() => window.removeEventListener("focus", onFocus));
+
+      // Non-blocking GitHub release update check
+      setTimeout(async () => {
+        try {
+          const r = await fetch("https://api.github.com/repos/rorcoder999/codedrop/releases/latest", {
+            headers: { Accept: "application/vnd.github+json" },
+          });
+          if (r.ok) {
+            const data = await r.json();
+            if (data?.tag_name && isNewerVersion(data.tag_name, APP_VERSION)) {
+              updateAvailable = data.tag_name;
+            }
+          }
+        } catch {
+          // offline / rate-limited — ignore quietly
+        }
+      }, 3000);
 
       // Desktop drag & drop
       if (platform !== "android") {
@@ -734,6 +914,33 @@
   </header>
 
   <main class="content">
+    {#if updateAvailable}
+      <div class="banner update-banner row between gap">
+        <span>New version <strong>{updateAvailable}</strong> is available!</span>
+        <div class="row gap">
+          <a class="link-btn" href="https://rorcoder999.github.io/codedrop/" target="_blank" rel="noopener">Download</a>
+          <button class="icon-x" onclick={() => (updateAvailable = null)} aria-label="Dismiss update banner">✕</button>
+        </div>
+      </div>
+    {/if}
+
+    {#each receivedTexts as note (note.id)}
+      <section class="card received-text-card">
+        <div class="row between gap" style="margin-bottom: 8px;">
+          <div>
+            <div class="section-title" style="font-size: 14.5px;">📋 Text from {note.sender}</div>
+            <div class="muted small">{note.title} · not saved to disk</div>
+          </div>
+          <button class="icon-x" onclick={() => dismissReceivedText(note.id)} aria-label="Dismiss text">✕</button>
+        </div>
+        <pre class="received-text-body">{note.text}</pre>
+        <div class="row end gap wrap" style="margin-top: 10px;">
+          <button class="btn secondary small" onclick={() => saveReceivedText(note)}>Save as .txt</button>
+          <button class="btn primary small" onclick={() => copyReceivedText(note.text)}>Copy text</button>
+        </div>
+      </section>
+    {/each}
+
     {#if publicNetwork && (tab === "send" || tab === "receive")}
       <div class="banner warn">
         Windows set your network to <strong>Public</strong>, which can block Nearby discovery. Switch it to <strong>Private</strong> in Windows Network Settings.
@@ -752,6 +959,12 @@
               <div class="url-pill" style="width: 100%;">{waitingCode.display}</div>
             {:else}
               <div class="big-code">{waitingCode.display}</div>
+            {/if}
+            {#if codeQr}
+              <div class="qr-box" aria-label="QR code for this transfer">
+                {@html codeQr}
+              </div>
+              <div class="muted small">Scan QR or enter the code above</div>
             {/if}
             {#if transfer.multi}
               <div class="badge direct">
@@ -847,6 +1060,7 @@
             <button class="btn secondary" onclick={pickFolder}>Folder</button>
           {/if}
           <button class="btn secondary" onclick={() => (showTextModal = true)}>Text</button>
+          <button class="btn secondary" onclick={shareClipboardDirect}>Clipboard</button>
         </div>
 
         {#if selected.length > 0}
@@ -876,6 +1090,11 @@
 
         {#if webShare}
           <div class="web-share-live">
+            {#if webShareQr}
+              <div class="qr-box" aria-label="QR code for browser link">
+                {@html webShareQr}
+              </div>
+            {/if}
             <div class="url-pill">{webShare.url}</div>
             {#if webShare.publicInternet}
               <div class="muted small" style="text-align: center;">
@@ -970,6 +1189,21 @@
               </div>
             </div>
 
+            <div class="row between">
+              <div>
+                <div class="small" style="font-weight: 600;">Allow browser to upload to me</div>
+                <div class="muted small">Visitors can send files back from their browser</div>
+              </div>
+              <button
+                class="toggle"
+                class:on={webShareAllowUpload}
+                onclick={() => (webShareAllowUpload = !webShareAllowUpload)}
+                aria-label="Allow browser uploads"
+              >
+                <span class="knob"></span>
+              </button>
+            </div>
+
             <button
               class="btn primary"
               style="width: 100%;"
@@ -1029,17 +1263,30 @@
         {:else}
           <div class="peer-list">
             {#each peers as peer}
-              <button class="peer-row" onclick={() => sendToPeer(peer)}>
-                <div class="peer-icon">{peer.deviceType === "mobile" ? "📱" : "💻"}</div>
-                <div class="peer-meta">
-                  <div class="peer-name">{peer.alias}</div>
-                  <div class="muted small">
-                    {peer.deviceType} · {peer.ip}
-                    {#if !peer.isCodedrop} · LocalSend{/if}
+              <div class="peer-row-wrap">
+                <button class="peer-row" style="flex: 1;" onclick={() => sendToPeer(peer)}>
+                  <div class="peer-icon">{peer.deviceType === "mobile" ? "📱" : "💻"}</div>
+                  <div class="peer-meta">
+                    <div class="peer-name">{peer.alias}</div>
+                    <div class="muted small">
+                      {peer.deviceType} · {peer.ip}
+                      {#if !peer.isCodedrop} · LocalSend{/if}
+                    </div>
                   </div>
-                </div>
-                <span class="send-pill">Send</span>
-              </button>
+                  <span class="send-pill">Send</span>
+                </button>
+                <button
+                  class="trust-btn"
+                  class:trusted={settings.trustedFingerprints.includes(peer.fingerprint)}
+                  onclick={(e) => toggleTrust(peer.fingerprint, e)}
+                  title={settings.trustedFingerprints.includes(peer.fingerprint)
+                    ? "Trusted (auto-accept enabled)"
+                    : "Pin as trusted device (auto-accept)"}
+                  aria-label="Toggle trusted device"
+                >
+                  {settings.trustedFingerprints.includes(peer.fingerprint) ? "★" : "☆"}
+                </button>
+              </div>
             {/each}
           </div>
         {/if}
@@ -1244,8 +1491,11 @@
             <div class="muted small">…and {pendingOffer.files.length - 20} more</div>
           {/if}
         </div>
-        <div class="row end gap">
+        <div class="row end gap wrap">
           <button class="btn secondary" onclick={declineOffer}>Decline</button>
+          {#if pendingOffer.mode === "nearby" && pendingOffer.fingerprint}
+            <button class="btn secondary" onclick={trustAndAcceptOffer}>Trust &amp; Accept</button>
+          {/if}
           <button class="btn primary" onclick={acceptOffer}>Accept</button>
         </div>
       </div>
@@ -1865,5 +2115,73 @@
 
   textarea:focus {
     border-color: var(--accent);
+  }
+
+  .qr-box {
+    width: 156px;
+    height: 156px;
+    margin: 4px auto 2px;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #ffffff;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+  }
+
+  .qr-box :global(svg) {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .peer-row-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .trust-btn {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    font-size: 18px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .trust-btn.trusted {
+    color: #f59e0b;
+    border-color: rgba(245, 158, 11, 0.5);
+    background: rgba(245, 158, 11, 0.12);
+  }
+
+  .update-banner {
+    background: rgba(59, 130, 246, 0.14);
+    border: 1px solid rgba(59, 130, 246, 0.35);
+    color: var(--text);
+    padding: 9px 12px;
+    border-radius: 10px;
+    font-size: 12.5px;
+  }
+
+  .received-text-card {
+    border-color: rgba(16, 185, 129, 0.45);
+  }
+
+  .received-text-body {
+    margin: 0;
+    padding: 10px 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    max-height: 180px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12.5px;
   }
 </style>

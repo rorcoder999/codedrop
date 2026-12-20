@@ -1,7 +1,7 @@
 {
   "name": "codedrop-app",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -15,7 +15,8 @@
     "@tauri-apps/plugin-deep-link": "^2.2.1",
     "@tauri-apps/plugin-dialog": "^2.2.1",
     "@tauri-apps/plugin-fs": "^2.2.1",
-    "@tauri-apps/plugin-opener": "^2.2.6"
+    "@tauri-apps/plugin-opener": "^2.2.6",
+    "qrcode-generator": "^1.4.4"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^5.0.3",

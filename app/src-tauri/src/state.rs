@@ -22,6 +22,8 @@ pub struct AppState {
     pub transfer_active: AtomicBool,
     pub pending_deep_link: Mutex<Option<String>>,
     pub last_deep_link: Mutex<Option<(String, Instant)>>,
+    pub pending_send_paths: Mutex<Vec<String>>,
+    pub pending_send_text: Mutex<Option<String>>,
     pub web_share: Mutex<Option<(WebShareHandle, Option<PathBuf>)>>,
 }
 
@@ -39,6 +41,8 @@ impl AppState {
             transfer_active: AtomicBool::new(false),
             pending_deep_link: Mutex::new(None),
             last_deep_link: Mutex::new(None),
+            pending_send_paths: Mutex::new(Vec::new()),
+            pending_send_text: Mutex::new(None),
             web_share: Mutex::new(None),
         }
     }
