@@ -1,0 +1,566 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CodeDrop — Direct Device-to-Device File Transfer</title>
+  <meta name="description" content="Open-source, direct P2P file, folder, media, and text transfer for Windows, Android, macOS, Linux, and iOS. Zero accounts, zero cloud storage." />
+  <style>
+    :root {
+      --bg: #050608;
+      --surface: #0d1016;
+      --surface-2: #141923;
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #f3f6fb;
+      --muted: #93a0b4;
+      --accent: #3b82f6;
+      --accent-2: #10b981;
+      --accent-glow: rgba(59, 130, 246, 0.25);
+      --radius: 16px;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background:
+        radial-gradient(900px 420px at 50% -120px, rgba(59, 130, 246, 0.18), transparent 70%),
+        radial-gradient(600px 320px at 85% 15%, rgba(16, 185, 129, 0.10), transparent 70%),
+        var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; text-decoration: none; }
+    .wrap {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 28px 20px 72px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 40px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 700;
+      font-size: 19px;
+      letter-spacing: -0.02em;
+    }
+    .logo {
+      width: 38px;
+      height: 38px;
+      border-radius: 11px;
+      background: linear-gradient(135deg, #2563eb, #10b981);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 8px 24px rgba(37, 99, 235, 0.35);
+      font-size: 19px;
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .pill-link {
+      padding: 8px 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 500;
+      transition: border-color 0.15s, color 0.15s;
+    }
+    .pill-link:hover {
+      border-color: rgba(255, 255, 255, 0.22);
+      color: var(--text);
+    }
+
+    .hero {
+      text-align: center;
+      max-width: 720px;
+      margin: 0 auto 40px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.28);
+      color: #6ee7b7;
+      font-size: 12.5px;
+      font-weight: 600;
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0 0 14px;
+      font-size: clamp(32px, 5.5vw, 52px);
+      line-height: 1.1;
+      letter-spacing: -0.03em;
+    }
+    .subtitle {
+      margin: 0 auto 28px;
+      color: var(--muted);
+      font-size: 17px;
+      max-width: 600px;
+    }
+
+    .primary-cta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 28px;
+    }
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 14px 24px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #3b82f6, #2563eb);
+      color: #fff;
+      font-weight: 600;
+      font-size: 15px;
+      box-shadow: 0 10px 30px var(--accent-glow);
+      transition: transform 0.15s, filter 0.15s;
+    }
+    .btn-primary:hover { transform: translateY(-1px); filter: brightness(1.08); }
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 14px 20px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-weight: 600;
+      font-size: 14.5px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .btn-secondary:hover {
+      border-color: rgba(255, 255, 255, 0.22);
+      background: var(--surface-2);
+    }
+
+    .stats-bar {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin: 0 auto 44px;
+    }
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      text-align: center;
+    }
+    .stat-value {
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #fff;
+    }
+    .stat-label {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 0 0 16px;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 22px;
+      letter-spacing: -0.02em;
+    }
+    .section-head span {
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .platforms {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 14px;
+      margin-bottom: 44px;
+    }
+    .platform-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      transition: border-color 0.15s;
+    }
+    .platform-card.detected {
+      border-color: rgba(59, 130, 246, 0.55);
+      box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.2);
+    }
+    .platform-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .platform-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 17px;
+      font-weight: 700;
+    }
+    .os-tag {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--muted);
+    }
+    .platform-card.detected .os-tag {
+      background: rgba(59, 130, 246, 0.18);
+      color: #93c5fd;
+    }
+    .asset-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .asset-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .asset-row:hover {
+      border-color: rgba(59, 130, 246, 0.45);
+      background: #1a2130;
+    }
+    .asset-meta {
+      min-width: 0;
+    }
+    .asset-name {
+      font-size: 13.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .asset-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .dl-chip {
+      flex-shrink: 0;
+      padding: 6px 11px;
+      border-radius: 8px;
+      background: rgba(59, 130, 246, 0.16);
+      color: #93c5fd;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .platform-note {
+      font-size: 12px;
+      color: var(--muted);
+      margin: -4px 0 0;
+    }
+
+    .features {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+      margin-bottom: 44px;
+    }
+    .feat {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+    }
+    .feat h3 {
+      margin: 0 0 6px;
+      font-size: 15px;
+    }
+    .feat p {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding-top: 22px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    footer a:hover { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <div class="logo">⇄</div>
+        <span>CodeDrop</span>
+      </div>
+      <nav class="nav">
+        <a class="pill-link" href="#downloads">Downloads</a>
+        <a class="pill-link" href="https://github.com/rorcoder999/codedrop/releases" target="_blank" rel="noopener">All Releases</a>
+        <a class="pill-link" href="https://github.com/rorcoder999/codedrop" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </header>
+
+    <section class="hero">
+      <div class="badge" id="version-badge">Loading latest release…</div>
+      <h1>Direct file sharing.<br />Zero cloud. Zero accounts.</h1>
+      <p class="subtitle">
+        Send files, folders, media, and text directly between Windows, Android, macOS, Linux, and iOS using an 8-digit code, a browser link, or Nearby Wi-Fi (LocalSend v2.1 compatible).
+      </p>
+      <div class="primary-cta">
+        <a id="primary-dl" class="btn-primary" href="https://github.com/rorcoder999/codedrop/releases/latest">
+          Download CodeDrop
+        </a>
+        <a class="btn-secondary" href="https://github.com/rorcoder999/codedrop" target="_blank" rel="noopener">
+          View Source on GitHub
+        </a>
+      </div>
+    </section>
+
+    <section class="stats-bar" aria-label="Live download statistics">
+      <div class="stat-card">
+        <div class="stat-value" id="stat-total">—</div>
+        <div class="stat-label">Total Downloads (All Versions)</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value" id="stat-latest">—</div>
+        <div class="stat-label">Latest Release Downloads</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value" id="stat-version">v0.1.0</div>
+        <div class="stat-label">Latest Version</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value">5 OS</div>
+        <div class="stat-label">Win · Android · macOS · Linux · iOS</div>
+      </div>
+    </section>
+
+    <section id="downloads">
+      <div class="section-head">
+        <h2>Download for your device</h2>
+        <span id="stats-status">Live counts synced from GitHub Releases</span>
+      </div>
+      <div class="platforms" id="platforms-grid"></div>
+    </section>
+
+    <section class="features">
+      <div class="feat">
+        <h3>8-Digit P2P Codes</h3>
+        <p>Full-speed end-to-end encrypted transfers over QUIC with multi-receiver support and zero setup.</p>
+      </div>
+      <div class="feat">
+        <h3>Any-Browser Links</h3>
+        <p>Built-in HTTP/HTTPS share server with custom download limits, expiry timer, PIN lock, and public internet access.</p>
+      </div>
+      <div class="feat">
+        <h3>LocalSend v2.1 Interop</h3>
+        <p>Discover and exchange files on the same Wi-Fi with both CodeDrop and the official LocalSend app.</p>
+      </div>
+      <div class="feat">
+        <h3>100% Open Source</h3>
+        <p>Built with Rust, Tauri 2, and Svelte 5 under the MIT license. No telemetry, no tracking, no cloud storage.</p>
+      </div>
+    </section>
+
+    <footer>
+      <span>CodeDrop · Open-Source MIT License</span>
+      <span>
+        <a href="https://github.com/rorcoder999/codedrop/issues" target="_blank" rel="noopener">Report an issue</a>
+        ·
+        <a href="https://github.com/rorcoder999/codedrop/releases" target="_blank" rel="noopener">Release archive</a>
+      </span>
+    </footer>
+  </div>
+
+  <script>
+    const hostMatch = location.hostname.match(/^([^.]+)\.github\.io$/i);
+    const pathRepo = location.pathname.split('/').filter(Boolean)[0];
+    const REPO = (hostMatch && pathRepo) ? `${hostMatch[1]}/${pathRepo}` : 'rorcoder999/codedrop';
+    const FALLBACK_TAG = 'v0.1.0';
+    const FALLBACK_BASE = `https://github.com/${REPO}/releases/download/${FALLBACK_TAG}`;
+
+    const FALLBACK_ASSETS = [
+      { name: 'CodeDrop-0.1.0-setup.exe', size: 7150000, download_count: 0, browser_download_url: `${FALLBACK_BASE}/CodeDrop-0.1.0-setup.exe` },
+      { name: 'CodeDrop-0.1.0-portable.exe', size: 28200000, download_count: 0, browser_download_url: `${FALLBACK_BASE}/CodeDrop-0.1.0-portable.exe` },
+      { name: 'CodeDrop-0.1.0-arm64.apk', size: 28660000, download_count: 0, browser_download_url: `${FALLBACK_BASE}/CodeDrop-0.1.0-arm64.apk` },
+      { name: 'CodeDrop-0.1.0-macos-apple-silicon.dmg', size: 0, download_count: 0, browser_download_url: `${FALLBACK_BASE}/CodeDrop-0.1.0-macos-apple-silicon.dmg` },
+      { name: 'CodeDrop-0.1.0-macos-intel.dmg', size: 0, download_count: 0, browser_download_url: `${FALLBACK_BASE}/CodeDrop-0.1.0-macos-intel.dmg` },
+      { name: 'CodeDrop_0.1.0_amd64.AppImage', size: 0, download_count: 0, browser_download_url: `${FALLBACK_BASE}/CodeDrop_0.1.0_amd64.AppImage` },
+      { name: 'CodeDrop_0.1.0_amd64.deb', size: 0, download_count: 0, browser_download_url: `${FALLBACK_BASE}/CodeDrop_0.1.0_amd64.deb` },
+      { name: 'CodeDrop-0.1.0-1.x86_64.rpm', size: 0, download_count: 0, browser_download_url: `${FALLBACK_BASE}/CodeDrop-0.1.0-1.x86_64.rpm` },
+      { name: 'CodeDrop-0.1.0-ios-unsigned.ipa', size: 0, download_count: 0, browser_download_url: `${FALLBACK_BASE}/CodeDrop-0.1.0-ios-unsigned.ipa` }
+    ];
+
+    function detectOS() {
+      const ua = navigator.userAgent || '';
+      if (/Android/i.test(ua)) return 'android';
+      if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
+      if (/Win/i.test(ua)) return 'windows';
+      if (/Mac/i.test(ua)) return 'macos';
+      if (/Linux/i.test(ua)) return 'linux';
+      return 'windows';
+    }
+
+    function fmtBytes(b) {
+      if (!b) return '';
+      const mb = b / (1024 * 1024);
+      return `${mb.toFixed(1)} MB`;
+    }
+
+    function fmtNum(n) {
+      return Number(n || 0).toLocaleString();
+    }
+
+    function labelForAsset(name) {
+      const n = name.toLowerCase();
+      if (n.endsWith('-setup.exe')) return 'Windows Installer (.exe)';
+      if (n.endsWith('-portable.exe')) return 'Windows Portable (.exe)';
+      if (n.endsWith('.apk')) return 'Android APK (arm64-v8a)';
+      if (n.includes('apple-silicon') && n.endsWith('.dmg')) return 'macOS Apple Silicon (.dmg)';
+      if (n.includes('intel') && n.endsWith('.dmg')) return 'macOS Intel (.dmg)';
+      if (n.endsWith('.appimage')) return 'Linux AppImage (x64)';
+      if (n.endsWith('.deb')) return 'Debian / Ubuntu (.deb)';
+      if (n.endsWith('.rpm')) return 'Fedora / RHEL (.rpm)';
+      if (n.endsWith('.ipa')) return 'iOS Unsigned IPA (Sideload)';
+      return name;
+    }
+
+    function groupAssets(assets) {
+      const groups = [
+        { id: 'windows', title: 'Windows', icon: '🪟', note: 'Windows 10 / 11 (x64)', match: n => n.endsWith('.exe') || n.endsWith('.msi'), items: [] },
+        { id: 'android', title: 'Android', icon: '🤖', note: 'Android 7.0+ (arm64-v8a signed APK)', match: n => n.endsWith('.apk') || n.endsWith('.aab'), items: [] },
+        { id: 'macos', title: 'macOS', icon: '🍎', note: 'macOS 12+ (Apple Silicon & Intel)', match: n => n.endsWith('.dmg'), items: [] },
+        { id: 'linux', title: 'Linux', icon: '🐧', note: 'x86_64 AppImage, Debian/Ubuntu, Fedora', match: n => n.endsWith('.appimage') || n.endsWith('.deb') || n.endsWith('.rpm'), items: [] },
+        { id: 'ios', title: 'iOS', icon: '📱', note: 'Install via AltStore, SideStore, or Xcode', match: n => n.endsWith('.ipa'), items: [] }
+      ];
+      for (const a of assets) {
+        const lower = a.name.toLowerCase();
+        const g = groups.find(gr => gr.match(lower));
+        if (g) g.items.push(a);
+      }
+      return groups;
+    }
+
+    function render(tag, latestAssets, totalAllReleases, live) {
+      const userOs = detectOS();
+      const latestSum = latestAssets.reduce((s, a) => s + (a.download_count || 0), 0);
+
+      document.getElementById('version-badge').textContent = `Latest release · ${tag} · Open Source`;
+      document.getElementById('stat-version').textContent = tag;
+      document.getElementById('stat-total').textContent = live ? fmtNum(totalAllReleases) : 'Live on GitHub';
+      document.getElementById('stat-latest').textContent = live ? fmtNum(latestSum) : '—';
+
+      const groups = groupAssets(latestAssets);
+      // Put user's detected OS first
+      groups.sort((a, b) => (a.id === userOs ? -1 : b.id === userOs ? 1 : 0));
+
+      const primaryGroup = groups.find(g => g.id === userOs && g.items.length > 0) || groups[0];
+      if (primaryGroup && primaryGroup.items[0]) {
+        const primaryAsset = primaryGroup.items[0];
+        const btn = document.getElementById('primary-dl');
+        btn.href = primaryAsset.browser_download_url;
+        btn.textContent = `Download for ${primaryGroup.title} (${tag})`;
+      }
+
+      const grid = document.getElementById('platforms-grid');
+      grid.innerHTML = '';
+
+      for (const g of groups) {
+        if (!g.items.length) continue;
+        const gDownloads = g.items.reduce((s, a) => s + (a.download_count || 0), 0);
+        const isDetected = g.id === userOs;
+        const card = document.createElement('div');
+        card.className = 'platform-card' + (isDetected ? ' detected' : '');
+        card.innerHTML = `
+          <div class="platform-top">
+            <div class="platform-title"><span>${g.icon}</span><span>${g.title}</span></div>
+            <span class="os-tag">${isDetected ? 'Your OS · ' : ''}${live ? `${fmtNum(gDownloads)} downloads` : g.items.length + ' files'}</span>
+          </div>
+          <p class="platform-note">${g.note}</p>
+          <div class="asset-list">
+            ${g.items.map(a => {
+              const parts = [];
+              const sz = fmtBytes(a.size);
+              if (sz) parts.push(sz);
+              if (live) parts.push(`${fmtNum(a.download_count)} downloads`);
+              return `
+                <a class="asset-row" href="${a.browser_download_url}">
+                  <div class="asset-meta">
+                    <div class="asset-name">${labelForAsset(a.name)}</div>
+                    <div class="asset-sub">${parts.join(' · ') || a.name}</div>
+                  </div>
+                  <span class="dl-chip">Download</span>
+                </a>
+              `;
+            }).join('')}
+          </div>
+        `;
+        grid.appendChild(card);
+      }
+    }
+
+    async function load() {
+      try {
+        const res = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=30`, {
+          headers: { Accept: 'application/vnd.github+json' }
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const releases = await res.json();
+        if (!Array.isArray(releases) || releases.length === 0) throw new Error('No releases');
+
+        const latest = releases[0];
+        let total = 0;
+        for (const r of releases) {
+          for (const a of (r.assets || [])) total += a.download_count || 0;
+        }
+        render(latest.tag_name, latest.assets || [], total, true);
+      } catch (err) {
+        document.getElementById('stats-status').textContent = 'Showing cached release links (GitHub API rate-limited)';
+        render(FALLBACK_TAG, FALLBACK_ASSETS, 0, false);
+      }
+    }
+
+    load();
+  </script>
+</body>
+</html>
